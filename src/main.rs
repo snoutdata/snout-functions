@@ -20,6 +20,7 @@ macro_rules! debug {
 	};
 }
 
+mod capsule;
 mod compress;
 mod compressible;
 mod confine;

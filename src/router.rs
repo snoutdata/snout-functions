@@ -93,9 +93,12 @@ pub struct Project {
 	/// Its orders; dropped to stop it (its stdin closing ends it).
 	orders: tokio::sync::Mutex<Option<ChildStdin>>,
 	/// The manifest file's time when it was last sent, and the bundles in its directory.
-	sent: Mutex<(Option<SystemTime>, HashSet<String>)>,
+	sent: Mutex<(Option<SystemTime>, Copies)>,
+	/// The wall clock limit of the manifest last sent: how long a request it started may still run
+	/// once a newer one drops its bundle.
+	wall_ms: AtomicU64,
 	/// Held while its directory is written, so a changed manifest and the refresh in `watch`
-	/// never copy the same bundle at once.
+	/// never copy, or remove, the same bundle at once.
 	preparing: tokio::sync::Mutex<()>,
 	inflight: AtomicUsize,
 	last_used_ms: AtomicU64,
@@ -118,6 +121,8 @@ struct Spare {
 pub struct Router {
 	manifests: Manifests,
 	bundles: PathBuf,
+	/// The host agent's socket that moves a project's process into the project's capsule (capsule.rs).
+	capsule: PathBuf,
 	views: PathBuf,
 	door: Option<Vec<u8>>,
 	confine: bool,
@@ -155,6 +160,7 @@ impl Router {
 		}
 		Ok(Arc::new(Router {
 			bundles: root.join("bundles"),
+			capsule: root.join(crate::capsule::SOCKET),
 			manifests: Manifests::new(root),
 			views,
 			door,
@@ -288,6 +294,11 @@ impl Router {
 			None => self.spawn_spare()?,
 		};
 		self.keep_spares();
+		// Into the project's capsule before it is given the project: what its code allocates from here
+		// on is the capsule's (capsule.rs). Refused, the spare is dropped, and its stdin closing ends it.
+		if crate::capsule::adopt(&self.capsule, name, spare.pid).await? == crate::capsule::Adoption::Adopted {
+			debug!("{name}: its process (pid {}) is in the project's capsule", spare.pid);
+		}
 		// Before the order, so every line the project's code can write is tagged with its project:
 		// none of it runs until the process has read this.
 		if spare.owner.set(name.to_owned()).is_err() {
@@ -306,7 +317,8 @@ impl Router {
 			pid: spare.pid,
 			uid: self.confine.then_some(uid),
 			orders: tokio::sync::Mutex::new(Some(spare.stdin)),
-			sent: Mutex::new((stamp, digests.into_iter().collect())),
+			sent: Mutex::new((stamp, Copies::new(&digests))),
+			wall_ms: AtomicU64::new(manifest.limits.wall_ms),
 			preparing: tokio::sync::Mutex::new(()),
 			inflight: AtomicUsize::new(0),
 			last_used_ms: AtomicU64::new(self.now_ms()),
@@ -315,24 +327,28 @@ impl Router {
 	}
 
 	/// A changed manifest: its new bundles into the project's directory first, then the manifest.
+	///
+	/// The bundles it no longer names stay in the directory for `grace_ms` (`Copies`), then
+	/// `refresh` removes them. Held under `preparing` until `sent` says what the directory holds, so
+	/// a refresh never removes a bundle copied here for a manifest it has not yet seen.
 	async fn send_manifest(&self, project: &Arc<Project>, manifest: &Manifest, stamp: Option<SystemTime>) -> Result<(), String> {
-		let missing: Vec<String> = {
-			let sent = project.sent.lock().map_err(|_| "poisoned")?;
-			digests(manifest).into_iter().filter(|digest| !sent.1.contains(digest)).collect()
-		};
+		let _preparing = project.preparing.lock().await;
+		let named = digests(manifest);
+		let missing = project.sent.lock().map_err(|_| "poisoned")?.1.missing(&named);
 		if !missing.is_empty() {
-			let _preparing = project.preparing.lock().await;
-			let (bundles, view, confine, uid, todo) = (self.bundles.clone(), self.views.join(&project.name), self.confine, self.uid_for(&project.name), missing.clone());
+			let (bundles, view, confine, uid, todo) = (self.bundles.clone(), self.views.join(&project.name), self.confine, self.uid_for(&project.name), missing);
 			tokio::task::spawn_blocking(move || prepare(&view, &bundles, &todo, confine.then_some(uid))).await.map_err(|error| error.to_string())??;
 		}
 		let line = format!("{}\n", serde_json::json!({ "manifest": manifest.for_project() }));
 		let mut orders = project.orders.lock().await;
 		let stdin = orders.as_mut().ok_or("its process was stopped")?;
 		stdin.write_all(line.as_bytes()).await.map_err(|error| format!("its process did not take the change: {error}"))?;
+		let until_ms = self.now_ms().saturating_add(grace_ms(self.idle_ms, project.wall_ms.load(Ordering::Acquire)));
 		if let Ok(mut sent) = project.sent.lock() {
 			sent.0 = stamp;
-			sent.1.extend(missing);
+			sent.1.name(&named, until_ms);
 		}
+		project.wall_ms.store(manifest.limits.wall_ms, Ordering::Release);
 		Ok(())
 	}
 
@@ -360,6 +376,16 @@ impl Router {
 
 	fn stop(&self, project: &Arc<Project>, why: &str) {
 		debug!("{}: its process stopped ({why})", project.name);
+		// Its directory goes with it, set aside before the name can be given a new process, so the
+		// next start prepares an empty one and never races the removal. Nothing is in flight: it is
+		// stopped only idle (`watch`, `make_room`), and it ends the moment its stdin closes.
+		if let Some(aside) = set_aside(&self.views, &project.name) {
+			tokio::task::spawn_blocking(move || {
+				if let Err(error) = std::fs::remove_dir_all(&aside) {
+					eprintln!("{}: {error}", aside.display());
+				}
+			});
+		}
 		project.alive.store(false, Ordering::Release);
 		// Its stdin closing is what ends it.
 		let closing = project.clone();
@@ -430,22 +456,37 @@ impl Router {
 		}
 	}
 
-	/// Each running project's copies, against what the host has built since they were taken.
+	/// Each running project's copies, against what the host has built since they were taken, and
+	/// the copies its manifest stopped naming more than their grace ago removed.
 	///
 	/// A manifest that has not changed is never sent again, so without this a bundle the host
 	/// rebuilds (after a failed build, or under a new builder) would be served from the copy taken
 	/// before, for as long as the project's process lived. The check is a few stats per bundle.
+	///
+	/// Before 0.2.14 a copy was never removed while its project's process ran, and this copied every
+	/// bundle a manifest had ever named back in: a project redeployed often and never idle held
+	/// gigabytes of them, and filled its host's disk.
 	async fn refresh(&self) {
 		for project in self.live() {
 			let Ok(_preparing) = project.preparing.try_lock() else {
 				continue;
 			};
-			let digests: Vec<String> = project.sent.lock().map(|sent| sent.1.iter().cloned().collect()).unwrap_or_default();
+			let now = self.now_ms();
+			let Ok((digests, kept)) = project.sent.lock().map(|mut sent| (sent.1.current(), sent.1.kept(now))) else {
+				continue;
+			};
 			let (bundles, view, confine, uid) = (self.bundles.clone(), self.views.join(&project.name), self.confine, self.uid_for(&project.name));
-			match tokio::task::spawn_blocking(move || prepare(&view, &bundles, &digests, confine.then_some(uid))).await {
-				Ok(Ok(replaced)) => {
+			let done = tokio::task::spawn_blocking(move || -> Result<(Vec<String>, Vec<String>), String> {
+				let replaced = prepare(&view, &bundles, &digests, confine.then_some(uid))?;
+				Ok((replaced, prune(&view, &kept)?))
+			});
+			match done.await {
+				Ok(Ok((replaced, removed))) => {
 					for digest in replaced {
 						eprintln!("{}: bundle {digest} was built again on the host, so its copy was replaced", project.name);
+					}
+					if !removed.is_empty() {
+						debug!("{}: {} bundles its manifest no longer names were removed", project.name, removed.len());
 					}
 				}
 				Ok(Err(error)) => eprintln!("{}: its bundles could not be refreshed: {error}", project.name),
@@ -512,6 +553,104 @@ const REFRESH_TICKS: u64 = 50;
 
 fn now_ms() -> u64 {
 	u64::try_from(crate::uptime_ms()).unwrap_or(u64::MAX)
+}
+
+/// A margin over the supervisor's idle sweep (every 5 s) and a worker's stop.
+const REAP_MARGIN_MS: u64 = 60_000;
+
+/// How long a bundle a newer manifest dropped keeps its copy: as long as one of its workers may
+/// still run. Workers are keyed by digest (supervisor.rs), so the new manifest's requests never
+/// reach one; a request already in it runs at most `wall_ms`, and the worker is stopped once
+/// idle for `idle_ms`. Until then it may still import from its copy (loader.rs reads modules as
+/// they are imported).
+fn grace_ms(idle_ms: u64, wall_ms: u64) -> u64 {
+	idle_ms.saturating_add(wall_ms).saturating_add(REAP_MARGIN_MS)
+}
+
+/// The bundles a project's directory holds: those its manifest names, and those a newer
+/// manifest dropped, each until its grace ends (`grace_ms`).
+#[derive(Debug, Default)]
+struct Copies {
+	named: HashSet<String>,
+	dropped: HashMap<String, u64>,
+}
+
+impl Copies {
+	fn new(digests: &[String]) -> Self {
+		Copies { named: digests.iter().cloned().collect(), dropped: HashMap::new() }
+	}
+
+	/// The digests a manifest names that are not named now: those to copy before it is sent.
+	fn missing(&self, digests: &[String]) -> Vec<String> {
+		digests.iter().filter(|digest| !self.named.contains(*digest)).cloned().collect()
+	}
+
+	/// A new manifest sent: what it names is named, and what it no longer names is kept until `until_ms`.
+	fn name(&mut self, digests: &[String], until_ms: u64) {
+		let next: HashSet<String> = digests.iter().cloned().collect();
+		for gone in self.named.difference(&next) {
+			self.dropped.insert(gone.clone(), until_ms);
+		}
+		for digest in &next {
+			self.dropped.remove(digest);
+		}
+		self.named = next;
+	}
+
+	/// What the manifest names: what `refresh` keeps current.
+	fn current(&self) -> Vec<String> {
+		self.named.iter().cloned().collect()
+	}
+
+	/// What the directory keeps at `now_ms`: the named, and the dropped still in their grace.
+	fn kept(&mut self, now_ms: u64) -> HashSet<String> {
+		self.dropped.retain(|_, until_ms| now_ms <= *until_ms);
+		self.named.iter().chain(self.dropped.keys()).cloned().collect()
+	}
+}
+
+/// Every copy in a project's directory that `kept` does not name, removed; the names removed are
+/// returned. What starts with a dot is `prepare`'s own (a copy being made or being replaced) and
+/// is left to it.
+fn prune(view: &Path, kept: &HashSet<String>) -> Result<Vec<String>, String> {
+	let dir = view.join("bundles");
+	let entries = match std::fs::read_dir(&dir) {
+		Ok(entries) => entries,
+		Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+		Err(error) => return Err(format!("{}: {error}", dir.display())),
+	};
+	let mut removed = Vec::new();
+	for entry in entries.flatten() {
+		let name = entry.file_name().to_string_lossy().into_owned();
+		if name.starts_with('.') || kept.contains(&name) {
+			continue;
+		}
+		let path = entry.path();
+		// A link is removed as a link, never followed.
+		let gone = match entry.file_type() {
+			Ok(kind) if kind.is_dir() => std::fs::remove_dir_all(&path),
+			_ => std::fs::remove_file(&path),
+		};
+		gone.map_err(|error| format!("{}: {error}", path.display()))?;
+		removed.push(name);
+	}
+	removed.sort();
+	Ok(removed)
+}
+
+/// A stopped project's directory, renamed aside to be removed: the name is free again at once.
+fn set_aside(views: &Path, name: &str) -> Option<PathBuf> {
+	static ASIDE: AtomicU64 = AtomicU64::new(0);
+	let view = views.join(name);
+	let aside = views.join(format!(".stopped-{name}-{}", ASIDE.fetch_add(1, Ordering::Relaxed)));
+	match std::fs::rename(&view, &aside) {
+		Ok(()) => Some(aside),
+		Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+		Err(error) => {
+			eprintln!("{}: {error}", view.display());
+			None
+		}
+	}
 }
 
 /// The bundles a manifest names, those that are valid.
@@ -857,7 +996,7 @@ impl Body for Passing {
 
 #[cfg(test)]
 mod tests {
-	use super::{PASSED, RELAY_LINE, answered_by, ca_env, prepare, relay};
+	use super::{Copies, PASSED, RELAY_LINE, answered_by, ca_env, grace_ms, prepare, prune, relay, set_aside};
 
 	#[test]
 	fn a_projects_process_is_handed_deno_certs_certificates_and_none_of_the_doors_secrets() {
@@ -914,6 +1053,144 @@ mod tests {
 
 		// Settled: nothing more to copy.
 		assert!(prepare(&view, &bundles, &digests, None).unwrap().is_empty());
+		let _ = std::fs::remove_dir_all(&root);
+	}
+
+	/// Bundles `d1`.. built and ready on the host, as `scratch` leaves `d1`.
+	fn bundles_of(root: &Path, names: &[&str]) -> PathBuf {
+		let bundles = root.join("bundles");
+		for name in names {
+			std::fs::create_dir_all(bundles.join(name).join("src")).unwrap();
+			std::fs::write(bundles.join(name).join("src").join("late.ts"), format!("export const from = '{name}';\n")).unwrap();
+			build(&bundles.join(name), "deno:2.9.7", Some("export {};"), None);
+		}
+		bundles
+	}
+
+	fn held(view: &Path) -> Vec<String> {
+		let mut names: Vec<String> = std::fs::read_dir(view.join("bundles")).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+		names.sort();
+		names
+	}
+
+	/// `refresh` as it runs: the named copies kept current, the rest past their grace removed.
+	fn refresh(view: &Path, bundles: &Path, copies: &mut Copies, now_ms: u64) {
+		prepare(view, bundles, &copies.current(), None).unwrap();
+		prune(view, &copies.kept(now_ms)).unwrap();
+	}
+
+	fn names(list: &[&str]) -> Vec<String> {
+		list.iter().map(|name| (*name).to_owned()).collect()
+	}
+
+	#[test]
+	fn a_refresh_never_copies_back_a_bundle_the_manifest_dropped() {
+		let root = scratch("dropped");
+		let (bundles, view) = (bundles_of(&root, &["d1", "d2"]), root.join("view"));
+		let mut copies = Copies::new(&names(&["d1"]));
+		prepare(&view, &bundles, &names(&["d1"]), None).unwrap();
+
+		let grace = grace_ms(60_000, 10_000);
+		let missing = copies.missing(&names(&["d2"]));
+		assert_eq!(missing, names(&["d2"]));
+		prepare(&view, &bundles, &missing, None).unwrap();
+		copies.name(&names(&["d2"]), 1_000 + grace);
+
+		for now in [2_000, 1_000 + grace + 1, 1_000 + grace + 5_000] {
+			refresh(&view, &bundles, &mut copies, now);
+		}
+		assert_eq!(held(&view), names(&["d2"]), "d1 is gone for good once its grace ends");
+		let _ = std::fs::remove_dir_all(&root);
+	}
+
+	#[test]
+	fn a_request_on_the_old_bundle_can_still_import_from_it_until_the_grace_ends() {
+		// A worker keeps its digest's copy until it can run no more: a request it holds may import
+		// a module lazily (loader.rs) after the new manifest has gone out.
+		let root = scratch("grace");
+		let (bundles, view) = (bundles_of(&root, &["d1", "d2"]), root.join("view"));
+		let mut copies = Copies::new(&names(&["d1"]));
+		prepare(&view, &bundles, &names(&["d1"]), None).unwrap();
+		let (idle, wall) = (60_000, 30_000);
+		assert_eq!(grace_ms(idle, wall), 150_000, "the worker's idle, the request's wall clock, and the reap margin");
+
+		let sent_at = 10_000;
+		prepare(&view, &bundles, &copies.missing(&names(&["d2"])), None).unwrap();
+		copies.name(&names(&["d2"]), sent_at + grace_ms(idle, wall));
+
+		// Every refresh while the old request may still run: its next import is there.
+		for now in (sent_at..=sent_at + grace_ms(idle, wall)).step_by(5_000) {
+			refresh(&view, &bundles, &mut copies, now);
+			assert_eq!(std::fs::read_to_string(view.join("bundles/d1/src/late.ts")).unwrap(), "export const from = 'd1';\n", "at {now} ms");
+		}
+		refresh(&view, &bundles, &mut copies, sent_at + grace_ms(idle, wall) + 1);
+		assert!(!view.join("bundles/d1").exists());
+		assert_eq!(held(&view), names(&["d2"]));
+		let _ = std::fs::remove_dir_all(&root);
+	}
+
+	#[test]
+	fn a_bundle_named_again_is_copied_again() {
+		let root = scratch("again");
+		let (bundles, view) = (bundles_of(&root, &["d1", "d2"]), root.join("view"));
+		let mut copies = Copies::new(&names(&["d1"]));
+		prepare(&view, &bundles, &names(&["d1"]), None).unwrap();
+		copies.name(&names(&["d2"]), 100);
+		prepare(&view, &bundles, &names(&["d2"]), None).unwrap();
+		refresh(&view, &bundles, &mut copies, 200);
+		assert_eq!(held(&view), names(&["d2"]));
+
+		// Named again after its copy went: missing, so copied before the manifest is sent.
+		let missing = copies.missing(&names(&["d1", "d2"]));
+		assert_eq!(missing, names(&["d1"]));
+		prepare(&view, &bundles, &missing, None).unwrap();
+		copies.name(&names(&["d1", "d2"]), 300);
+		refresh(&view, &bundles, &mut copies, 10_000);
+		assert_eq!(held(&view), names(&["d1", "d2"]));
+
+		// Named again while still in its grace: it stops being dropped, and outlives the grace.
+		copies.name(&names(&["d2"]), 20_000);
+		copies.name(&names(&["d1", "d2"]), 30_000);
+		refresh(&view, &bundles, &mut copies, 1_000_000);
+		assert_eq!(held(&view), names(&["d1", "d2"]));
+		let _ = std::fs::remove_dir_all(&root);
+	}
+
+	#[test]
+	fn a_stopped_project_starts_again_with_only_what_its_manifest_names() {
+		let root = scratch("stopped");
+		let bundles = bundles_of(&root, &["d1", "d2"]);
+		let views = root.join("views");
+		let view = views.join("p1");
+		prepare(&view, &bundles, &names(&["d1", "d2"]), None).unwrap();
+		std::fs::write(view.join("tmp").join("left"), "x").unwrap();
+
+		let aside = set_aside(&views, "p1").expect("set aside");
+		assert!(!view.exists(), "the name is free at once");
+		prepare(&view, &bundles, &names(&["d2"]), None).unwrap();
+		assert_eq!(held(&view), names(&["d2"]));
+		assert!(!view.join("tmp").join("left").exists());
+
+		std::fs::remove_dir_all(&aside).unwrap();
+		assert_eq!(set_aside(&views, "p1-never-started"), None);
+		let _ = std::fs::remove_dir_all(&root);
+	}
+
+	#[test]
+	fn pruning_removes_a_link_as_a_link_and_leaves_prepares_own_files() {
+		let root = scratch("links");
+		let (bundles, view) = (bundles_of(&root, &["d1"]), root.join("view"));
+		prepare(&view, &bundles, &names(&["d1"]), None).unwrap();
+		let outside = root.join("outside");
+		std::fs::create_dir_all(&outside).unwrap();
+		std::fs::write(outside.join("keep"), "x").unwrap();
+		std::os::unix::fs::symlink(&outside, view.join("bundles").join("planted")).unwrap();
+		std::fs::create_dir_all(view.join("bundles").join(".d9.partial")).unwrap();
+
+		let removed = prune(&view, &names(&["d1"]).into_iter().collect()).unwrap();
+		assert_eq!(removed, names(&["planted"]));
+		assert!(outside.join("keep").exists(), "never followed");
+		assert_eq!(held(&view), names(&[".d9.partial", "d1"]));
 		let _ = std::fs::remove_dir_all(&root);
 	}
 
